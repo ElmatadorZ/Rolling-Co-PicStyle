@@ -66,6 +66,9 @@ python3 skills/rolling/scripts/rolling_grade.py photo1.jpg photo2.jpg \
   --out-dir out --sheet out/_sheet.jpg            # house defaults
 python3 skills/rolling/scripts/rolling_grade.py photo3.jpg --wm-pos top --out-dir out
 python3 skills/rolling/scripts/rolling_grade.py photo4.jpg --crop 4:5 --wm-scale 0.65 --out-dir out
+# whole batch in one call, per-image settings after "@"
+python3 skills/rolling/scripts/rolling_grade.py "bars.jpg@lens=on;subject_m=0.8;melt=1.0;wm_pos=top" \
+  "rider.jpg@lens=on;subject_m=5" "camera_file.jpg" --out-dir out --sheet out/_sheet.jpg
 # phone photo -> full-frame Takumar look, rider ~5 m away
 python3 skills/rolling/scripts/rolling_grade.py phone.jpg --lens on --subject-m 5 --out-dir out
 python3 skills/rolling/scripts/rolling_grade.py phone.jpg --lens on --dof deep --out-dir out
@@ -89,8 +92,9 @@ python3 skills/rolling/scripts/rolling_grade.py phone.jpg --lens on --focus 0.48
 | `--melt` | 1.5 | blur calibration (1.0 = strict thin-lens) |
 | `--cat-eye` / `--thorium` | 0.35 / 1.0 | corner bokeh squash / amber cast |
 
-Each image prints a JSON line (`wm_pos`, `wm_busy`, `wm_bright`, `backdrop`, `flags`) that the
-skill uses to decide on a second pass.
+Each image prints one short JSON line (`i, out, lens, focus, wm, flags`; `--verbose` for everything).
+The contact sheet numbers each image and marks the focus point with a red cross, so one look is
+enough to review a batch. Re-run a single image with `--index N-1` to keep its file name.
 
 ## Structure
 ```

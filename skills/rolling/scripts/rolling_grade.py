@@ -15,6 +15,7 @@ import os
 import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import cv2
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
@@ -86,17 +87,17 @@ def film_grade(a, s):
 
 def halation(img, s):
     a = np.asarray(img).astype(np.float32) / 255.0
-    hl = np.clip((lum(a) - 0.82) * 5, 0, 1)
-    glow = Image.fromarray((hl * 255).astype(np.uint8)).filter(
-        ImageFilter.GaussianBlur(max(img.size) / 180))
-    gl = np.asarray(glow).astype(np.float32)[..., None] / 255.0
+    hl = np.clip((lum(a) - 0.82) * 5, 0, 1).astype(np.float32)
+    H, W = hl.shape
+    small = cv2.resize(hl, (W // 4, H // 4), interpolation=cv2.INTER_AREA)   # wide blur at 1/4 res
+    gl = cv2.resize(cv2.GaussianBlur(small, (0, 0), max(W, H) / 720), (W, H))[..., None]
     a = 1 - (1 - a) * (1 - gl * np.array([0.30, 0.12, 0.04]) * s)  # screen, red-orange
     return Image.fromarray((np.clip(a, 0, 1) * 255).astype(np.uint8))
 
 
 def vignette(a, s):
     H, W = a.shape[:2]
-    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    yy, xx = np.ogrid[0:H, 0:W]
     d = np.sqrt(((xx - W / 2) / (W / 2)) ** 2 + ((yy - H * 0.52) / (H / 2)) ** 2)
     v = 1 - 0.26 * s * np.clip(d - 0.45, 0, 1) ** 1.6
     return a * v[..., None]
@@ -172,10 +173,10 @@ def watermark(a, pos, scale, opacity, tag_boost=True):
 
     # adaptive soft backdrop (stronger on bright areas)
     k = float(np.clip((bright - 0.20) * 1.2, 0.18, 0.5))
-    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    yy, xx = np.ogrid[0:H, 0:W]
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
     e = ((xx - cx) / (tw * 0.75)) ** 2 + ((yy - cy) / (th * 1.4)) ** 2
-    a = a * (1 - (np.exp(-e * 1.5) * k)[..., None])
+    a = a * (1 - (np.exp(-e * 1.5) * k).astype(np.float32)[..., None])
 
     reg = a[y0:y1, x0:x1]
     reg = reg * (1 - sh[..., None])
@@ -220,24 +221,25 @@ def process(path, args, idx):
     img, lens_info = lens_stage(raw, img, args)
     if args.crop != "none":
         img = center_crop(img, CROPS[args.crop])
-    long_edge = max(img.size)
-    if args.upscale and long_edge < args.target_long:
-        f = args.target_long / long_edge
-        img = img.resize((int(img.width * f), int(img.height * f)), Image.LANCZOS)
-
+    # colour grade is per-pixel -> do it at native size, upscale after (same look, fewer pixels)
     s = args.strength
     a = np.asarray(img.filter(ImageFilter.GaussianBlur(0.5))).astype(np.float32) / 255.0
     a = film_grade(a, s)
     if lens_info.get("lens", "off").startswith("takumar") and args.thorium > 0:
         a = np.clip(a * (1 + (THORIUM - 1) * args.thorium), 0, 1)
     img = Image.fromarray((a * 255).astype(np.uint8))
+    long_edge = max(img.size)
+    if args.upscale and long_edge < args.target_long:
+        f = args.target_long / long_edge
+        img = img.resize((int(img.width * f), int(img.height * f)), Image.LANCZOS)
     lens_on = lens_info.get("lens", "off").startswith("takumar")
-    # large-radius "clarity" draws halos where a sharp subject meets smooth bokeh -> almost off with lens
-    img = img.filter(ImageFilter.UnsharpMask(radius=max(img.size) / 80,
-                                             percent=int((5 if lens_on else 22) * s), threshold=0))
+    # large-radius "clarity" draws halos where a sharp subject meets smooth bokeh -> off with lens
+    if not lens_on:
+        img = img.filter(ImageFilter.UnsharpMask(radius=max(img.size) / 80, percent=int(22 * s), threshold=0))
     fine = 30 if lens_on else 80      # Takumar wide open is soft; phone files are pre-sharpened
     img = img.filter(ImageFilter.UnsharpMask(radius=1.6, percent=int(fine * min(s, 1.2)), threshold=4))
-    img = halation(img, s)
+    if not lens_on:                   # the lens stage already rendered highlight bloom
+        img = halation(img, s)
     a = np.asarray(img).astype(np.float32) / 255.0
     a = vignette(a, s)
     a = grain(a, args.grain * (max(a.shape[:2]) / 3240) ** 0.3, args.seed + idx)
@@ -264,22 +266,39 @@ def process(path, args, idx):
         flags.append("no_subject_found_check_focus")
     if info.get("phone") is None and args.lens == "auto":
         flags.append("no_exif_decide_lens")
-    rep = {"input": path, "output": op, "size": out.size, **info, "flags": flags}
-    print(json.dumps(rep, ensure_ascii=False))
-    return op
+    if args.verbose:
+        rep = {"input": path, "output": op, "size": out.size, **info, "flags": flags}
+    else:  # only what the brain needs to decide pass 2 (keeps tokens low)
+        rep = {"i": idx + 1, "out": os.path.basename(op), "lens": info.get("lens", "off")[:7],
+               "focus": info.get("focus"), "wm": info.get("wm_pos"), "flags": flags}
+        rep = {k: v for k, v in rep.items() if v not in (None, [])}
+    print(json.dumps(rep, ensure_ascii=False, separators=(",", ":")))
+    return op, info.get("focus")
 
 
-def contact_sheet(paths, out):
-    ims = [Image.open(p) for p in paths]
-    cw = 800
-    thumbs = [im.resize((cw, int(im.height * cw / im.width))) for im in ims]
-    cols = 2 if len(thumbs) > 1 else 1
+def contact_sheet(results, out):
+    """One small image for the review step: numbered thumbs + red crosshair on the focus point."""
+    from PIL import ImageDraw
+    cw = 420
+    thumbs = []
+    for n, (p, focus) in enumerate(results, 1):
+        im = Image.open(p)
+        t = im.resize((cw, int(im.height * cw / im.width)))
+        d = ImageDraw.Draw(t)
+        if focus:
+            x, y = focus[0] * t.width, focus[1] * t.height
+            d.line((x - 14, y, x + 14, y), fill=(255, 40, 40), width=3)
+            d.line((x, y - 14, x, y + 14), fill=(255, 40, 40), width=3)
+        d.rectangle((0, 0, 34, 26), fill=(0, 0, 0))
+        d.text((8, 6), str(n), fill=(255, 255, 255))
+        thumbs.append(t)
+    cols = min(3, len(thumbs))
     rows = (len(thumbs) + cols - 1) // cols
     rh = max(t.height for t in thumbs)
     sheet = Image.new("RGB", (cw * cols, rh * rows), "white")
     for i, t in enumerate(thumbs):
         sheet.paste(t, ((i % cols) * cw, (i // cols) * rh))
-    sheet.save(out, quality=85)
+    sheet.save(out, quality=72)
 
 
 def main():
@@ -297,6 +316,8 @@ def main():
     p.add_argument("--wm-scale", type=float, default=0.55, help="logo width / image width")
     p.add_argument("--wm-opacity", type=float, default=0.62)
     p.add_argument("--sheet", default="", help="write a contact sheet preview here")
+    p.add_argument("--verbose", action="store_true", help="full JSON per image")
+    p.add_argument("--index", type=int, default=None, help="numbering offset (pass 2 keeps names)")
     # full-frame lens emulation (Canon RP + Super-Takumar 50mm f/1.4)
     p.add_argument("--lens", default="auto", choices=["auto", "on", "off"],
                    help="auto = on for phone photos (EXIF), off for camera files")
@@ -310,7 +331,17 @@ def main():
     p.add_argument("--depth", default="model", choices=["model", "heuristic"])
     args = p.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
-    outs = [process(pth, args, i) for i, pth in enumerate(args.images)]
+    outs = []
+    for i, spec in enumerate(args.images):
+        # per-image overrides in one call:  photo.jpg@subject_m=0.8;wm_pos=top;focus=0.5,0.4
+        pth, _, ov = spec.partition("@")
+        a = argparse.Namespace(**vars(args))
+        for kv in filter(None, ov.split(";")):
+            k, _, v = kv.partition("=")
+            k = k.strip().replace("-", "_")
+            cur = getattr(a, k)
+            setattr(a, k, type(cur)(v) if isinstance(cur, (int, float)) and not isinstance(cur, bool) else v)
+        outs.append(process(pth, a, i if args.index is None else args.index + i))
     if args.sheet:
         contact_sheet(outs, args.sheet)
 

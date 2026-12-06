@@ -83,6 +83,7 @@ def estimate_disparity(rgb01, size=518):
     if _SESSION is None:
         so = ort.SessionOptions()
         so.log_severity_level = 3
+        so.intra_op_num_threads = os.cpu_count() or 2
         _SESSION = ort.InferenceSession(model_path(), so, providers=["CPUExecutionProvider"])
     H, W = rgb01.shape[:2]
     s = size / min(H, W)
@@ -152,6 +153,20 @@ def auto_focus(disp):
     return (x + 0.5) / w, (y + 0.5) / h, float(score.max())
 
 
+def _touches_edge(m, top=False):
+    e = max(1, m.shape[0] // 20)
+    t = m[-e:].any() or m[:, :e].any() or m[:, -e:].any()
+    return t or (top and m[:e].any())
+
+
+def ground_residual(small):
+    """Height above the ground/background trend (row-wise low percentile, smoothed)."""
+    h = small.shape[0]
+    rowbg = np.percentile(small, 20, axis=1).astype(np.float32)
+    rowbg = cv2.GaussianBlur(rowbg[:, None], (0, 0), max(1.0, h / 40))[:, 0]
+    return small - rowbg[:, None]
+
+
 def subject_mask(disp, fx, fy):
     """The focused object as one piece (head to wheels), so it shares a single focus plane.
     Ground is removed first (disparity that just follows the row trend), so the mask cannot
@@ -162,11 +177,8 @@ def subject_mask(disp, fx, fy):
     h, w = small.shape
     sx, sy = min(w - 1, int(fx * w)), min(h - 1, int(fy * h))
     fv = float(np.median(small[max(0, sy - 2):sy + 3, max(0, sx - 2):sx + 3]))
-    # ground/background trend per row: low percentile (a wide handlebar can fill >50 % of a row,
-    # so the median would mistake the object for ground), smoothed across rows
-    rowbg = np.percentile(small, 20, axis=1).astype(np.float32)
-    rowbg = cv2.GaussianBlur(rowbg[:, None], (0, 0), max(1.0, h / 40))[:, 0]
-    resid = small - rowbg[:, None]
+    # low percentile, not median: a wide handlebar can fill >50 % of a row
+    resid = ground_residual(small)
     obj = resid > 0.04
     # background level just around the subject
     ring = np.zeros_like(obj)
@@ -174,7 +186,17 @@ def subject_mask(disp, fx, fy):
     bgv = small[ring & ~obj]
     bg = float(np.median(bgv)) if bgv.size else 0.0
     lo = (fv + bg) / 2
-    cand = (obj & (small > lo) & (small < fv + 0.18)).astype(np.uint8)
+    # the subject is (locally) flat in depth; a steep ramp is the side of a different, nearer object
+    gy, gx = np.gradient(cv2.GaussianBlur(small, (0, 0), 1.0))
+    flat = np.hypot(gx, gy) < 0.010
+    cand = obj & flat & (small > lo) & (small < fv + 0.06)
+    nearpart = obj & flat & (small >= fv + 0.06) & (small < fv + 0.25)
+    n2, lab2 = cv2.connectedComponents(nearpart.astype(np.uint8), connectivity=8)
+    for k in range(1, n2):                       # interior mounted parts join the subject;
+        part = lab2 == k                         # edge-touching ones are foreground occluders
+        if not _touches_edge(part):
+            cand |= part
+    cand = cand.astype(np.uint8)
     cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     n, lab = cv2.connectedComponents(cand, connectivity=8)
     if n <= 1:
@@ -192,6 +214,37 @@ def subject_mask(disp, fx, fy):
     m = cv2.resize(m, (W, H), interpolation=cv2.INTER_LINEAR)
     m = cv2.GaussianBlur(m, (0, 0), max(1.5, W / 900))
     return np.clip(m, 0, 1), float(m.mean())
+
+
+def flatten_near_objects(disp, fval, subject, core=0.15, keep=0.3):
+    """A real object is thin compared with its distance, but monocular depth exaggerates the
+    curvature of close objects (a thigh reads as a steep ramp). Foreground occluders — near objects
+    whose nearest part runs off the left/right/bottom edge (leg, leaves, fence) — get their internal
+    depth spread compressed toward their near surface, so they blur as one piece like a real lens.
+    Interior objects (mounted parts, subject) are never touched."""
+    H, W = disp.shape
+    sc = 640 / max(H, W)
+    small = cv2.resize(disp, (int(W * sc), int(H * sc)), interpolation=cv2.INTER_AREA)
+    subj = cv2.resize(subject, small.shape[::-1], interpolation=cv2.INTER_AREA) > 0.3
+    obj = ground_residual(small) > 0.04                    # objects, never the ground plane
+    seeds = (small > fval + core) & ~subj & obj
+    n, lab = cv2.connectedComponents(seeds.astype(np.uint8), connectivity=8)
+    region = np.zeros(small.shape, bool)
+    grow = np.ones((7, 7), np.uint8)
+    for k in range(1, n):
+        comp = lab == k
+        if comp.sum() < 30 or not _touches_edge(comp) or comp[: max(1, small.shape[0] // 20)].any():
+            continue
+        region |= cv2.dilate(comp.astype(np.uint8), grow).astype(bool) & obj & ~subj
+    if not region.any() or region.mean() > 0.35:
+        return disp, 0.0
+    top = np.percentile(small[region], 90)
+    flat = np.where(region, top - (top - small) * keep, small).astype(np.float32)
+    m = cv2.GaussianBlur(region.astype(np.float32), (0, 0), 1.0)
+    flat_full = cv2.resize(flat, (W, H), interpolation=cv2.INTER_LINEAR)
+    m_full = cv2.resize(m, (W, H), interpolation=cv2.INTER_LINEAR)
+    out = disp * (1 - m_full) + np.maximum(disp, flat_full) * m_full
+    return out.astype(np.float32), float(region.mean())
 
 
 def focus_value(disp, fx, fy):
@@ -233,98 +286,130 @@ def coc_scale(W, aperture, subject_m, fval, melt=1.0):
     return c_per_unit / 2 * W / SENSOR_MM * melt
 
 
+def _down(x, f):
+    if f == 1:
+        return x
+    return cv2.resize(x, (x.shape[1] // f, x.shape[0] // f), interpolation=cv2.INTER_AREA)
+
+
+def _up(x, W, H):
+    return cv2.resize(x, (W, H), interpolation=cv2.INTER_LINEAR)
+
+
+def _gauss_lowres(x, sigma, W, H):
+    """Large Gaussian computed at reduced resolution (identical look, ~f^2 faster)."""
+    f = int(max(1, min(8, sigma // 4)))
+    return _up(cv2.GaussianBlur(_down(x, f), (0, 0), max(sigma / f, 0.5)), W, H)
+
+
 def render(lin, disp, fval, aperture, k_px, cat_eye=0.35, highlight=3.0):
     H, W = disp.shape
-    delta = disp - fval
-    coc = delta * k_px                                      # px, + = in front of focus, - = behind
-    acc = 0.75                                              # acceptable CoC (px) = depth of field zone
-    coc = np.sign(coc) * np.maximum(np.abs(coc) - acc, 0)
-    rmax = float(np.abs(coc).max()) + 1e-3
+    coc = (disp - fval) * k_px                              # px, + = in front of focus, - = behind
+    coc = (np.sign(coc) * np.maximum(np.abs(coc) - 0.75, 0)).astype(np.float32)  # 0.75 px = DoF zone
+    rmax = float(np.abs(coc).max())
+    if rmax < 1.0:
+        return lin, coc
 
-    lvl = [0, 1.5, 3, 5, 8, 12, 17, 24, 33, 45, 60, 80, 105, 135]
-    lvl = [v for v in lvl if v <= rmax * 1.05] or [0]
-    if len(lvl) == 1:
-        return lin, coc
-    if lvl[-1] < rmax * 0.95:
-        lvl.append(rmax)
-    centers = [-v for v in reversed(lvl[1:])] + lvl         # far ... 0 ... near
-    if np.nanmax(coc) < 0.5 and np.nanmin(coc) > -0.5:
-        return lin, coc
+    # geometric radius levels (x1.6): blur steps below ~1.6x are not visible
+    lv = [0.0]
+    r = 1.5
+    while r < rmax * 1.02:
+        lv.append(r)
+        r *= 1.6
+    if lv[-1] < rmax * 0.9:
+        lv.append(rmax)
+    C = np.array([-v for v in reversed(lv[1:])] + lv, np.float32)     # far ... 0 ... near
+    idx = np.clip(np.searchsorted(C, coc), 1, len(C) - 1)
+    lo_c, hi_c = C[idx - 1], C[idx]
+    t = np.clip((coc - lo_c) / np.maximum(hi_c - lo_c, 1e-6), 0, 1).astype(np.float32)
 
     L = luminance(lin)
-    boost = 1 + highlight * np.clip((L - 0.72) / 0.28, 0, 1) ** 2
-    lin_b = lin * boost[..., None]
+    lin_b = lin * (1 + highlight * np.clip((L - 0.72) / 0.28, 0, 1) ** 2)[..., None]
 
-    # background fill for disocclusions (behind in-focus / near objects)
-    wfar = np.clip(-coc / max(rmax, 1e-3), 0, 1) + 0.02
-    sig = max(rmax * 0.6, 2)
-    num = cv2.GaussianBlur(lin_b * wfar[..., None], (0, 0), sig)
-    den = cv2.GaussianBlur(wfar, (0, 0), sig)[..., None]
-    canvas = num / np.maximum(den, 1e-4)
-
-    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-    theta = np.arctan2(yy - H / 2, xx - W / 2)
-    rn = np.sqrt(((xx - W / 2) / (W / 2)) ** 2 + ((yy - H / 2) / (H / 2)) ** 2) / np.sqrt(2)
-    zone = np.clip((rn - 0.35) / 0.55, 0, 1) * cat_eye
-
-    # contaminated edge pixels: on the blurrier side of a strong depth step they still carry the
-    # sharp object's colour (anti-aliasing / depth misalignment). Rendering them blurred smears a dark
-    # ghost of the subject into the bokeh. Make them holes; blurred neighbours fill them.
-    ac = np.abs(coc).astype(np.float32)
+    # contaminated pixels on the BACKGROUND side of a strong depth step carry the sharp subject's
+    # colour; blurring them smears a ghost into the bokeh -> holes. Foreground (coc > 0) is never
+    # holed: a near object must spread over what is behind it, as with a real lens.
+    ac = np.abs(coc)
     win = np.ones((2 * max(2, W // 500) + 1,) * 2, np.uint8)
     lo_, hi_ = cv2.erode(ac, win), cv2.dilate(ac, win)
-    hole = ((hi_ - lo_) > 6) & (ac > lo_ + 1.0)
-    keep = (~hole).astype(np.float32)
+    keep = ~(((hi_ - lo_) > 6) & (ac > lo_ + 1.0) & (coc < 0))
 
-    eye = np.eye(len(centers), dtype=np.float32)
-    for i, c in enumerate(centers):
-        m = np.interp(coc, centers, eye[i]).astype(np.float32) * keep
-        if m.max() < 1e-3:
+    # disocclusion fill (what is behind in-focus / near objects), low-res
+    wfar = np.clip(-coc / rmax, 0, 1) + 0.02
+    sig = max(rmax * 0.6, 2)
+    canvas = _gauss_lowres(lin_b * wfar[..., None], sig, W, H) / \
+        np.maximum(_gauss_lowres(wfar, sig, W, H), 1e-4)[..., None]
+
+    geo = {}
+
+    def geometry(f):
+        if f not in geo:
+            h, w = H // f, W // f
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            th = np.arctan2(yy - h / 2, xx - w / 2)
+            rn = np.sqrt(((xx - w / 2) / (w / 2)) ** 2 + ((yy - h / 2) / (h / 2)) ** 2) / np.sqrt(2)
+            zone = np.clip((rn - 0.35) / 0.55, 0, 1) * cat_eye
+            wts = [np.clip(np.cos(2 * (th - p)), 0, 1) ** 2 for p in (0, np.pi / 4, np.pi / 2, 3 * np.pi / 4)]
+            ws = sum(wts)
+            geo[f] = (zone[..., None], [(w_ / np.maximum(ws, 1e-4))[..., None] for w_ in wts])
+        return geo[f]
+
+    present = np.zeros(len(C), bool)
+    present[np.unique(idx)] = True
+    present[np.unique(idx - 1)] = True
+
+    # Back-to-front. Background layers (blurred, smooth) composite on a half-res canvas; the canvas
+    # goes full-res only when the first sharp layer arrives. Saves most full-res array work.
+    half = (_down(idx.astype(np.float32), 2).round().astype(np.int64),
+            _down(t, 2), _down(keep.astype(np.float32), 2))
+    canvas = _down(canvas, 2)
+    full = False
+    for i in np.where(present)[0]:
+        r = abs(float(C[i]))
+        f = 1 if r < 4 else 2 if r < 10 else 4 if r < 24 else 8     # kernel radius stays <= ~12 px
+        if f == 1 and not full:
+            canvas, full = _up(canvas, W, H), True
+        ii, tt, kk = (idx, t, keep) if full else half
+        m = (np.where(ii == i, tt, 0) + np.where(ii - 1 == i, 1 - tt, 0)).astype(np.float32) * kk
+        if not m.any():
             continue
-        r = abs(c)
         src = lin if r < 2 else lin_b
+        if not full:
+            src = _down(src, 2)
+            f = max(1, f // 2)
         if r < 0.75:
-            col, a = src, m
-        else:
-            f = 1 if r < 6 else (2 if r < 18 else 4)
-            rs = r / f
-            hs, ws = H // f, W // f
-            stack = np.dstack([src * m[..., None], m])
-            if f > 1:
-                stack = cv2.resize(stack, (ws, hs), interpolation=cv2.INTER_AREA)
-            out = conv(stack, disc_kernel(rs))
-            if cat_eye > 0 and rs >= 4:
-                th = cv2.resize(theta, (ws, hs)) if f > 1 else theta
-                zz = cv2.resize(zone, (ws, hs)) if f > 1 else zone
-                acc = np.zeros_like(out)
-                wsum = np.zeros(out.shape[:2], np.float32)
-                for phi in (0, np.pi / 4, np.pi / 2, 3 * np.pi / 4):
-                    wgt = np.clip(np.cos(2 * (th - phi)), 0, 1) ** 2
-                    acc += conv(stack, disc_kernel(rs, squash=0.62, angle=phi)) * wgt[..., None]
-                    wsum += wgt
-                ell = acc / np.maximum(wsum, 1e-4)[..., None]
-                out = out * (1 - zz[..., None]) + ell * zz[..., None]
-            if f > 1:
-                out = cv2.resize(out, (W, H), interpolation=cv2.INTER_LINEAR)
-            a = np.clip(out[..., 3], 0, 1)
-            col = out[..., :3] / np.maximum(out[..., 3:4], 1e-4)
+            canvas = src * m[..., None] + canvas * (1 - m[..., None])
+            continue
+        rs = r / (f * (1 if full else 2))
+        stack = _down(np.dstack([src * m[..., None], m]), f)
+        out = conv(stack, disc_kernel(rs))
+        if cat_eye > 0 and rs >= 3:
+            zone, wts = geometry(f * (1 if full else 2))
+            ell = sum(conv(stack, disc_kernel(rs, squash=0.62, angle=p)) * w_
+                      for p, w_ in zip((0, np.pi / 4, np.pi / 2, 3 * np.pi / 4), wts))
+            out = out * (1 - zone) + ell * zone
+        if f > 1:
+            out = _up(out, canvas.shape[1], canvas.shape[0])
+        a = np.clip(out[..., 3], 0, 1)
+        col = out[..., :3] / np.maximum(out[..., 3:4], 1e-4)
         canvas = col * a[..., None] + canvas * (1 - a[..., None])
+    if not full:
+        canvas = _up(canvas, W, H)
 
-    # highlight shoulder (bokeh balls stay bright without clipping flat)
-    x = canvas
+    x = canvas  # highlight shoulder: bokeh balls stay bright without flat clipping
     canvas = np.where(x > 0.8, 0.8 + 0.2 * (1 - np.exp(-(x - 0.8) / 0.2)), x)
     return canvas.astype(np.float32), coc
 
 
 def lens_character(lin, aperture, W):
-    """Wide-open spherical-aberration glow + optical vignetting."""
-    k = (1.4 / aperture) ** 1.5
-    g = cv2.GaussianBlur(lin, (0, 0), 0.010 * W)
-    hl = cv2.GaussianBlur(np.clip(lin - 0.65, 0, None), (0, 0), 0.025 * W)
-    out = lin * (1 - 0.07 * k) + g * 0.07 * k + hl * np.array([0.16, 0.11, 0.06]) * k
+    """Wide-open spherical-aberration glow + optical vignetting (blurs at low res)."""
     H = lin.shape[0]
-    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-    rho2 = (((xx - W / 2) / (W / 2)) ** 2 + ((yy - H / 2) / (H / 2)) ** 2) / 2
+    k = (1.4 / aperture) ** 1.5
+    g = _gauss_lowres(lin, 0.010 * W, W, H)
+    hl = _gauss_lowres(np.clip(lin - 0.65, 0, None), 0.025 * W, W, H)
+    out = lin * (1 - 0.07 * k) + g * 0.07 * k + hl * np.array([0.16, 0.11, 0.06], np.float32) * k
+    yy, xx = np.ogrid[0:H, 0:W]
+    rho2 = ((((xx - W / 2) / (W / 2)) ** 2 + ((yy - H / 2) / (H / 2)) ** 2) / 2).astype(np.float32)
     vig = 1 - 0.40 * k * rho2 ** 1.2
     return out * np.clip(vig, 0.3, 1)[..., None]
 
@@ -359,7 +444,9 @@ def apply_lens(img, aperture=1.4, focus="auto", depth_mode="model", cat_eye=0.35
     fval = focus_value(disp, fx, fy)
     sm, area = subject_mask(disp, fx, fy)
     disp = disp * (1 - sm) + fval * sm
+    disp, near_area = flatten_near_objects(disp, fval, sm)
     info["subject_area"] = round(area, 3)
+    info["near_area"] = round(near_area, 3)
     info.update(focus=[round(fx, 3), round(fy, 3)], focus_disp=round(fval, 3))
 
     lin = srgb_to_lin(rgb)
