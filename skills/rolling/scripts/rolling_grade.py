@@ -211,7 +211,8 @@ def lens_stage(raw, img, args):
         return img, {"lens": "off", "camera": make or "unknown", "phone": phone}
     ap = DOF_PRESETS[args.dof] if args.dof else args.aperture
     img, li = apply_lens(img, aperture=ap, focus=args.focus, depth_mode=args.depth,
-                         cat_eye=args.cat_eye, subject_m=args.subject_m, melt=args.melt)
+                         cat_eye=args.cat_eye, subject_m=args.subject_m, melt=args.melt,
+                         use_cache=not args.no_cache)
     return img, {"lens": "takumar-50-1.4", "camera": make or "unknown", "phone": phone, **li}
 
 
@@ -270,6 +271,7 @@ def process(path, args, idx):
         rep = {"input": path, "output": op, "size": out.size, **info, "flags": flags}
     else:  # only what the brain needs to decide pass 2 (keeps tokens low)
         rep = {"i": idx + 1, "out": os.path.basename(op), "lens": info.get("lens", "off")[:7],
+               "cache": info.get("cache"),
                "focus": info.get("focus"), "wm": info.get("wm_pos"), "flags": flags}
         rep = {k: v for k, v in rep.items() if v not in (None, [])}
     print(json.dumps(rep, ensure_ascii=False, separators=(",", ":")))
@@ -317,6 +319,7 @@ def main():
     p.add_argument("--wm-opacity", type=float, default=0.62)
     p.add_argument("--sheet", default="", help="write a contact sheet preview here")
     p.add_argument("--verbose", action="store_true", help="full JSON per image")
+    p.add_argument("--no-cache", action="store_true", help="ignore and do not write the lens cache")
     p.add_argument("--index", type=int, default=None, help="numbering offset (pass 2 keeps names)")
     # full-frame lens emulation (Canon RP + Super-Takumar 50mm f/1.4)
     p.add_argument("--lens", default="auto", choices=["auto", "on", "off"],

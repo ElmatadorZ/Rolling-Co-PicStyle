@@ -414,25 +414,85 @@ def lens_character(lin, aperture, W):
     return out * np.clip(vig, 0.3, 1)[..., None]
 
 
+# ---------------------------------------------------------------- cache
+# Deterministic pipeline => a cached result is byte-identical to recomputing it.
+# Keys include the image pixels, every parameter and a hash of THIS file, so any code change
+# invalidates old entries automatically. Two levels: depth (reused when focus/distance change)
+# and final lens render (reused when only grade/watermark change).
+_CODE_HASH = hashlib.sha256(open(os.path.abspath(__file__), "rb").read()).hexdigest()[:16]
+CACHE_KEEP = 60                      # newest files kept per level
+
+
+def cache_dir(kind):
+    root = os.environ.get("ROLLING_CACHE", os.path.join(os.path.expanduser("~"), ".cache", "rolling"))
+    d = os.path.join(root, kind)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _key(*parts):
+    h = hashlib.sha256(_CODE_HASH.encode())
+    for p in parts:
+        h.update(p if isinstance(p, bytes) else repr(p).encode())
+    return h.hexdigest()[:32]
+
+
+def _prune(d):
+    fs = sorted((os.path.join(d, f) for f in os.listdir(d)), key=os.path.getmtime, reverse=True)
+    for f in fs[CACHE_KEEP * 2:]:
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+
+
+def _atomic_save(path, writer):
+    tmp = path + ".part"
+    writer(tmp)
+    os.replace(tmp, path)
+
+
 def apply_lens(img, aperture=1.4, focus="auto", depth_mode="model", cat_eye=0.35,
-               work_long=2400, save_depth=None, subject_m=4.0, melt=1.5):
+               work_long=2400, save_depth=None, subject_m=4.0, melt=1.5, use_cache=True):
     """img: PIL RGB. Returns (PIL RGB, info dict)."""
     if cv2 is None:
         raise RuntimeError("opencv-python is required for the lens engine")
     W0, H0 = img.size
+    pix = hashlib.sha256(img.tobytes()).hexdigest()
+    params = (aperture, focus, depth_mode, cat_eye, work_long, subject_m, melt)
+    rkey = _key("render", pix, (W0, H0), params)
+    if use_cache:
+        rd = cache_dir("render")
+        rp = os.path.join(rd, rkey + ".png")
+        if os.path.isfile(rp) and os.path.isfile(rp + ".json"):
+            info = json.load(open(rp + ".json"))
+            info["cache"] = "hit"
+            return Image.open(rp).convert("RGB"), info
+
     s = min(1.0, work_long / max(W0, H0))
     work = img.resize((int(W0 * s), int(H0 * s)), Image.LANCZOS) if s < 1 else img
     rgb = np.asarray(work).astype(np.float32) / 255.0
-    info = {"aperture": aperture}
-    try:
-        if depth_mode == "heuristic":
-            raise RuntimeError("heuristic requested")
-        disp = estimate_disparity(rgb)
-        info["depth"] = "depth-anything-v2-small"
-    except Exception as e:  # network blocked, onnxruntime missing, …
-        disp = heuristic_disparity(rgb)
-        info["depth"] = f"heuristic ({str(e)[:60]})"
-    disp = refine_depth(disp, rgb)
+    info = {"aperture": aperture, "cache": "miss"}
+    dkey = _key("depth", pix, (W0, H0), depth_mode, work_long)
+    dp = os.path.join(cache_dir("depth"), dkey + ".npy") if use_cache else None
+    if dp and os.path.isfile(dp) and os.path.isfile(dp + ".json"):
+        disp = np.load(dp)
+        info["depth"] = json.load(open(dp + ".json"))["depth"]
+        info["cache"] = "depth"
+    else:
+        try:
+            if depth_mode == "heuristic":
+                raise RuntimeError("heuristic requested")
+            disp = estimate_disparity(rgb)
+            info["depth"] = "depth-anything-v2-small"
+        except Exception as e:  # network blocked, onnxruntime missing, …
+            disp = heuristic_disparity(rgb)
+            info["depth"] = f"heuristic ({str(e)[:60]})"
+        disp = refine_depth(disp, rgb)
+        if dp and not info["depth"].startswith("heuristic"):   # never cache a fallback
+            _atomic_save(dp, lambda t: np.save(open(t, "wb"), disp))
+            json.dump({"depth": info["depth"]}, open(dp + ".json", "w"))
+            _prune(os.path.dirname(dp))
     if save_depth:
         Image.fromarray((disp * 255).astype(np.uint8)).save(save_depth)
 
@@ -459,6 +519,10 @@ def apply_lens(img, aperture=1.4, focus="auto", depth_mode="model", cat_eye=0.35
     if s < 1:
         res = res.resize((W0, H0), Image.LANCZOS)
     info["max_coc_px"] = round(float(np.abs(coc).max()) / s, 1)
+    if use_cache and not info["depth"].startswith("heuristic"):
+        _atomic_save(rp, lambda t: res.save(t, format="PNG", compress_level=1))
+        json.dump({k: v for k, v in info.items() if k != "cache"}, open(rp + ".json", "w"))
+        _prune(rd)
     return res, info
 
 

@@ -25,7 +25,9 @@ python3 SKILL_DIR/scripts/rolling_grade.py \
   "a.jpg@subject_m=0.8;melt=1.0;wm_pos=top" "b.jpg@subject_m=5" "c.jpg" \
   --out-dir rolling_out --sheet rolling_out/_sheet.jpg
 ```
-Output: one short JSON line per image (`i, out, lens, focus, wm, flags`).
+Output: one short JSON line per image (`i, out, lens, cache, focus, wm, flags`).
+Lens results are cached (keyed on pixels + settings + engine code), so a re-run that changes only
+`wm_*`, `strength`, `crop` is ~2 s and byte-identical; changing `focus`/`subject_m` reuses the depth map.
 First lens run downloads the depth model once (~99 MB, cached).
 
 ## 3. Check `_sheet.jpg` once

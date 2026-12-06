@@ -93,6 +93,11 @@ python3 skills/rolling/scripts/rolling_grade.py phone.jpg --lens on --focus 0.48
 | `--cat-eye` / `--thorium` | 0.35 / 1.0 | corner bokeh squash / amber cast |
 
 Each image prints one short JSON line (`i, out, lens, focus, wm, flags`; `--verbose` for everything).
+Lens results are cached in `~/.cache/rolling/` (or `ROLLING_CACHE`): a re-run that only changes the
+watermark, grade or crop takes ~2 s instead of ~7 s and is byte-identical to recomputing; changing
+focus or subject distance reuses the depth map. Keys include a hash of the engine code, so editing the
+code invalidates old entries. `--no-cache` disables it.
+
 The contact sheet numbers each image and marks the focus point with a red cross, so one look is
 enough to review a batch. Re-run a single image with `--index N-1` to keep its file name.
 
