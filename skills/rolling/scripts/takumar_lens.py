@@ -124,14 +124,7 @@ def refine_depth(disp, rgb01):
     r = max(4, int(max(disp.shape) / 400))
     d = guided_filter(g, disp, r, 1e-3)
     d = guided_filter(g, d, max(2, r // 2), 2e-4)
-    # snap depth discontinuities: a pixel belongs to the near OR the far side, never "half way",
-    # otherwise a ring of half-blurred background texture appears around sharp subjects
-    k = np.ones((7, 7), np.uint8)
-    dmin, dmax = cv2.erode(d, k), cv2.dilate(d, k)
-    edge = (dmax - dmin) > 0.08
-    snapped = np.where(np.abs(d - dmin) < np.abs(d - dmax), dmin, dmax)
-    d = np.where(edge, snapped, d)
-    d = guided_filter(g, d.astype(np.float32), 2, 5e-5)   # anti-alias along image edges
+    d = guided_filter(g, d.astype(np.float32), 2, 5e-5)   # pixel-level alignment to image edges
     return np.clip(d, 0, 1).astype(np.float32)
 
 
@@ -302,10 +295,57 @@ def _gauss_lowres(x, sigma, W, H):
     return _up(cv2.GaussianBlur(_down(x, f), (0, 0), max(sigma / f, 0.5)), W, H)
 
 
-def render(lin, disp, fval, aperture, k_px, cat_eye=0.35, highlight=3.0):
+DEPTH_NOISE = 0.035
+HOLE_CAP = 0.12
+
+
+def denoise_depth(disp):
+    """Edge-preserving flattening inside objects: smooth small depth wobble, keep real jumps."""
+    H, W = disp.shape
+    sc = 640 / max(H, W)
+    small = cv2.resize(disp, (int(W * sc), int(H * sc)), interpolation=cv2.INTER_AREA)
+    sm = small.copy()
+    for _ in range(3):
+        sm = cv2.bilateralFilter(sm, 9, 0.06, 6)
+    delta = cv2.resize(sm - small, (W, H), interpolation=cv2.INTER_LINEAR)
+    return np.clip(disp + delta, 0, 1).astype(np.float32)
+
+
+def enclosed_holes(disp, fval, W, H):
+    """Areas enclosed by the subject plane (wheel interiors, frame triangles)."""
+    sc = 640 / max(H, W)
+    small = cv2.resize(disp, (int(W * sc), int(H * sc)), interpolation=cv2.INTER_AREA)
+    near = (np.abs(small - fval) < 0.12).astype(np.uint8)
+    near = cv2.morphologyEx(near, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    ff = np.zeros((near.shape[0] + 2, near.shape[1] + 2), np.uint8)
+    inv = (1 - near).astype(np.uint8)
+    for y in range(inv.shape[0]):                          # flood the outside from every border
+        for x in (0, inv.shape[1] - 1):
+            if inv[y, x] and not ff[y + 1, x + 1]:
+                cv2.floodFill(inv, ff, (x, y), 2)
+    for x in range(inv.shape[1]):
+        for y in (0, inv.shape[0] - 1):
+            if inv[y, x] and not ff[y + 1, x + 1]:
+                cv2.floodFill(inv, ff, (x, y), 2)
+    holes = (inv == 1).astype(np.float32)                  # enclosed, not reachable from outside
+    return cv2.resize(holes, (W, H), interpolation=cv2.INTER_LINEAR)
+
+
+def render(lin, disp, fval, aperture, k_px, cat_eye=0.35, highlight=3.0, holes=None):
     H, W = disp.shape
     coc = (disp - fval) * k_px                              # px, + = in front of focus, - = behind
-    coc = (np.sign(coc) * np.maximum(np.abs(coc) - 0.75, 0)).astype(np.float32)  # 0.75 px = DoF zone
+    # in-focus zone can never be narrower than what the depth model can resolve: monocular depth
+    # wobbles ~±0.035 inside one rigid object; treating that as distance makes one bike half-blurred
+    acc = max(0.75, DEPTH_NOISE * k_px)
+    coc = (np.sign(coc) * np.maximum(np.abs(coc) - acc, 0)).astype(np.float32)
+    # isolated pixels with an in-between blur show as dark specks on edges -> remove outliers
+    coc = cv2.medianBlur(coc.astype(np.float32), 5)
+    if holes is not None:
+        # seen through a gap in the subject (spokes, frame triangle) = usually just behind it; the
+        # depth model averages thin spokes with the scene and over-states that distance. Cap it, so
+        # spokes stay legible over a softly melted background, as with a real lens.
+        cap = max(2.5, HOLE_CAP * float(np.abs(coc).max()))
+        coc = np.where((holes > 0.5) & (coc < 0), np.maximum(coc, -cap), coc).astype(np.float32)
     rmax = float(np.abs(coc).max())
     if rmax < 1.0:
         return lin, coc
@@ -493,6 +533,7 @@ def apply_lens(img, aperture=1.4, focus="auto", depth_mode="model", cat_eye=0.35
             _atomic_save(dp, lambda t: np.save(open(t, "wb"), disp))
             json.dump({"depth": info["depth"]}, open(dp + ".json", "w"))
             _prune(os.path.dirname(dp))
+    disp = denoise_depth(disp)
     if save_depth:
         Image.fromarray((disp * 255).astype(np.uint8)).save(save_depth)
 
@@ -512,7 +553,10 @@ def apply_lens(img, aperture=1.4, focus="auto", depth_mode="model", cat_eye=0.35
     lin = srgb_to_lin(rgb)
     k_px = coc_scale(lin.shape[1], aperture, subject_m, fval, melt)
     info['subject_m'] = subject_m
-    lin, coc = render(lin, disp, fval, aperture, k_px, cat_eye=cat_eye)
+    H, W = disp.shape
+    holes = enclosed_holes(disp, fval, W, H)
+    info["holes"] = round(float(holes.mean()), 3)
+    lin, coc = render(lin, disp, fval, aperture, k_px, cat_eye=cat_eye, holes=holes)
     lin = lens_character(lin, aperture, lin.shape[1])
     out = (np.clip(lin_to_srgb(lin), 0, 1) * 255).astype(np.uint8)
     res = Image.fromarray(out)
