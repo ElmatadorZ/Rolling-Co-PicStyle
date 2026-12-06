@@ -1,0 +1,10 @@
+{
+  "name": "rolling-co-picstyle",
+  "version": "1.0.0",
+  "description": "Rolling & Co. film-style photo grade + centred ROLLING & CO. watermark. Run /rolling and upload photos.",
+  "author": { "name": "ElmatadorZ (Bunyawat Dechanon)" },
+  "homepage": "https://github.com/ElmatadorZ/Rolling-Co-PicStyle",
+  "repository": "https://github.com/ElmatadorZ/Rolling-Co-PicStyle",
+  "license": "Apache-2.0",
+  "keywords": ["photo", "film", "watermark", "rolling-co", "branding"]
+}

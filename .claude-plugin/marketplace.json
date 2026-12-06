@@ -1,0 +1,14 @@
+{
+  "name": "rolling-co",
+  "description": "Rolling & Co. brand tools for Claude — film-style photo grade + watermark.",
+  "owner": {
+    "name": "ElmatadorZ"
+  },
+  "plugins": [
+    {
+      "name": "rolling-co-picstyle",
+      "source": "./",
+      "description": "Rolling & Co. film-style photo grade + watermark (/rolling)."
+    }
+  ]
+}
