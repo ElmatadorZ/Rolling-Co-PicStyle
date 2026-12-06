@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 rolling_out/
 .DS_Store
+skills/rolling/models/
+*.onnx

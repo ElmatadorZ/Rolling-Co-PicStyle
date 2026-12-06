@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
@@ -191,8 +192,32 @@ def parse_pos(p):
     return p
 
 
+THORIUM = np.array([1.0, 0.972, 0.885], np.float32)   # aged thoriated glass: amber cast
+
+
+def lens_stage(raw, img, args):
+    """Full-frame / Takumar 50mm f/1.4 rendering. Decides on/off, returns (img, info)."""
+    phone, make = (None, "")
+    try:
+        from takumar_lens import apply_lens, is_phone, DOF_PRESETS
+        phone, make = is_phone(raw)
+    except Exception as e:  # missing deps
+        return img, {"lens": f"off (unavailable: {str(e)[:50]})"}
+    mode = args.lens
+    if mode == "auto":
+        mode = "on" if phone else "off"
+    if mode == "off":
+        return img, {"lens": "off", "camera": make or "unknown", "phone": phone}
+    ap = DOF_PRESETS[args.dof] if args.dof else args.aperture
+    img, li = apply_lens(img, aperture=ap, focus=args.focus, depth_mode=args.depth,
+                         cat_eye=args.cat_eye, subject_m=args.subject_m, melt=args.melt)
+    return img, {"lens": "takumar-50-1.4", "camera": make or "unknown", "phone": phone, **li}
+
+
 def process(path, args, idx):
-    img = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+    raw = Image.open(path)
+    img = ImageOps.exif_transpose(raw).convert("RGB")
+    img, lens_info = lens_stage(raw, img, args)
     if args.crop != "none":
         img = center_crop(img, CROPS[args.crop])
     long_edge = max(img.size)
@@ -203,6 +228,8 @@ def process(path, args, idx):
     s = args.strength
     a = np.asarray(img.filter(ImageFilter.GaussianBlur(0.5))).astype(np.float32) / 255.0
     a = film_grade(a, s)
+    if lens_info.get("lens", "off").startswith("takumar") and args.thorium > 0:
+        a = np.clip(a * (1 + (THORIUM - 1) * args.thorium), 0, 1)
     img = Image.fromarray((a * 255).astype(np.uint8))
     img = img.filter(ImageFilter.UnsharpMask(radius=max(img.size) / 80, percent=int(22 * s), threshold=0))
     img = img.filter(ImageFilter.UnsharpMask(radius=1.6, percent=int(80 * min(s, 1.2)), threshold=4))
@@ -211,9 +238,10 @@ def process(path, args, idx):
     a = vignette(a, s)
     a = grain(a, args.grain * (max(a.shape[:2]) / 3240) ** 0.3, args.seed + idx)
 
-    info = {}
+    info = dict(lens_info)
     if args.wm_pos != "none":
-        a, info = watermark(a, parse_pos(args.wm_pos), args.wm_scale, args.wm_opacity)
+        a, wmi = watermark(a, parse_pos(args.wm_pos), args.wm_scale, args.wm_opacity)
+        info.update(wmi)
 
     out = Image.fromarray((np.clip(a, 0, 1) * 255).astype(np.uint8))
     base = os.path.splitext(os.path.basename(path))[0]
@@ -226,6 +254,12 @@ def process(path, args, idx):
         flags.append("busy_watermark_area")
     if info.get("wm_bright", 0) > 0.6:
         flags.append("bright_watermark_area")
+    if str(info.get("depth", "")).startswith("heuristic"):
+        flags.append("depth_fallback_check_blur")
+    if info.get("lens", "").startswith("takumar") and info.get("subject_area", 1) == 0:
+        flags.append("no_subject_found_check_focus")
+    if info.get("phone") is None and args.lens == "auto":
+        flags.append("no_exif_decide_lens")
     rep = {"input": path, "output": op, "size": out.size, **info, "flags": flags}
     print(json.dumps(rep, ensure_ascii=False))
     return op
@@ -259,6 +293,17 @@ def main():
     p.add_argument("--wm-scale", type=float, default=0.55, help="logo width / image width")
     p.add_argument("--wm-opacity", type=float, default=0.62)
     p.add_argument("--sheet", default="", help="write a contact sheet preview here")
+    # full-frame lens emulation (Canon RP + Super-Takumar 50mm f/1.4)
+    p.add_argument("--lens", default="auto", choices=["auto", "on", "off"],
+                   help="auto = on for phone photos (EXIF), off for camera files")
+    p.add_argument("--dof", choices=["shallow", "medium", "deep"], help="f/1.4, f/2.8, f/8")
+    p.add_argument("--aperture", type=float, default=1.4)
+    p.add_argument("--focus", default="auto", help="auto or x,y fractions of the subject")
+    p.add_argument("--subject-m", type=float, default=4.0, help="distance to subject in metres")
+    p.add_argument("--melt", type=float, default=1.5)
+    p.add_argument("--cat-eye", type=float, default=0.35)
+    p.add_argument("--thorium", type=float, default=1.0, help="amber cast strength 0-1.5")
+    p.add_argument("--depth", default="model", choices=["model", "heuristic"])
     args = p.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
     outs = [process(pth, args, i) for i, pth in enumerate(args.images)]

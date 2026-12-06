@@ -1,67 +1,100 @@
 ---
 name: rolling
-description: Rolling & Co. photo look — film-style colour grade matching the brand's original photos plus the centred ROLLING & CO. watermark, for page ads and posts. Use when the user types /rolling or /Rolling, or asks to grade, apply the Rolling look, or watermark photos for Rolling & Co. (ปรับโทนภาพ Rolling, ใส่ลายน้ำ Rolling & Co.).
+description: Rolling & Co. photo look — film-style colour grade, full-frame Canon RP + Super-Takumar 50mm f/1.4 lens rendering (real depth-of-field bokeh, thorium amber) for phone photos, and the centred ROLLING & CO. watermark, for page ads and posts. Use when the user types /rolling or /Rolling, or asks to grade, apply the Rolling look, make a phone photo look full-frame, or watermark photos for Rolling & Co. (ปรับโทนภาพ Rolling, ใส่ลายน้ำ, ชัดตื้น ชัดลึก, ละลายหลังแบบฟูลเฟรม).
 ---
 
-# /rolling — Rolling & Co. Film Look + Watermark
+# /rolling — Rolling & Co. Film Look + Takumar Lens + Watermark
 
-Brain/body split: this file decides, `scripts/rolling_grade.py` executes.
-Never re-implement the grade inline; always call the script so every run is identical.
-
-## Brand look (what "correct" means)
-- Golden-hour warmth, cream highlights, brown-olive shadows, slightly lifted (faded) blacks.
-- Soft film contrast, gentle saturation, olive-leaning greens, warm halation around bright spots.
-- Fine film grain, light vignette that pulls the eye to the road / rider.
-- Watermark: white `ROLLING & CO.` (≈62% opacity) + `LIFE KEEPS ROLLING.` (bold, ≈95%) centred,
-  soft shadow, auto-darkened backdrop on bright areas. Logo asset: `assets/rolling-logo-white.png`.
-- Brand colour reference: #996840 (brown). Tagline: "Back to basics — bicycles, coffee & simple living".
-
+Brain/body split: this file decides, the scripts execute.
+- `scripts/rolling_grade.py` — the only entry point (lens → film grade → watermark).
+- `scripts/takumar_lens.py` — lens engine, imported by the grade script. Do not call it separately in normal runs.
+Never re-implement any step inline; always call the script so every run is identical.
 `SKILL_DIR` = the folder that contains this SKILL.md (the skill's base directory).
 
+## Brand look (what "correct" means)
+- **Film:** golden-hour warmth, cream highlights, brown-olive shadows, lifted blacks, soft contrast,
+  olive greens, warm halation, fine grain, light vignette.
+- **Lens (reference: Canon RP + Asahi Super-Takumar 50mm f/1.4, thoriated glass):**
+  - Background and foreground melt by real distance (depth map + thin-lens circle of confusion),
+    never a flat blur or a cut-out "portrait mode" edge.
+  - Whole subject sharp head-to-toe on one focus plane; ground at the same distance stays sharp too.
+  - Round, smooth bokeh with a slightly brighter rim; cat's-eye toward the frame corners.
+  - Wide-open glow (spherical aberration), optical vignetting, amber thorium cast.
+- **Watermark:** white `ROLLING & CO.` (≈62%) + bold `LIFE KEEPS ROLLING.` (≈95%) centred,
+  soft shadow, auto-darkened backdrop on bright areas. Asset: `assets/rolling-logo-white.png`.
+- Brand colour #996840. Tagline: "Back to basics — bicycles, coffee & simple living".
+
 ## Workflow (semi-automatic)
-1. **Collect inputs.** Use every image attached in the conversation (uploads folder). If none yet,
-   reply in one line asking the user to upload photos, then stop.
-   Optional user options (only use if they said so; do not ask by default):
-   crop (`1:1`, `4:5`, `16:9`, `9:16`, `3:2`), strength, watermark position, no watermark.
-2. **Pass 1 — run with house defaults** (same settings every time = repeatable look):
+1. **Collect inputs.** Use every image attached in the conversation. If none, ask in one line and stop.
+   Use these only if the user said so (do not ask by default): crop (`1:1`, `4:5`, `16:9`, `9:16`, `3:2`),
+   strength, watermark position, no watermark, depth of field
+   (ชัดตื้น/ละลาย/shallow → `--dof shallow`; ปานกลาง → `medium`; ชัดลึก/deep → `--dof deep`).
+2. **Look at each photo once before running** and set two things per image:
+   - **Lens:** `--lens auto` (default) turns it on for phone EXIF and off for real cameras. If the
+     photo has no EXIF, decide: everything sharp front-to-back, small-sensor/HDR look → `--lens on`;
+     already has optical background blur → leave `auto` (stays off).
+   - **Subject distance** `--subject-m` (drives how much things melt), estimated from the picture:
+
+     | scene | `--subject-m` |
+     |---|---|
+     | detail close-up (handlebar, cup, logo) | 0.6–1 |
+     | bike / product filling much of frame | 1.5–3 |
+     | person or bike on the road, mid-frame | 4–8 |
+     | small figure far down the road | 10–15 |
+     | landscape, no subject | use `--lens off` |
+3. **Pass 1** (group images that share settings into one call):
    ```bash
-   python3 SKILL_DIR/scripts/rolling_grade.py IMG1 IMG2 ... \
+   python3 SKILL_DIR/scripts/rolling_grade.py IMG1 IMG2 ... --subject-m 5 \
      --out-dir rolling_out --sheet rolling_out/_sheet.jpg
    ```
-   Each image prints a JSON line: `wm_pos, wm_busy, wm_bright, backdrop, flags`.
-3. **Inspect** `_sheet.jpg` with Read (look at it — this is the "semi" step). Check per image:
-   - Watermark covers the main subject (rider, bike, face, product)?
-   - `flags` contains `busy_watermark_area` / `bright_watermark_area` and the text looks weak?
-   - Grade broken: sky blown to white, skin badly off, image far darker/brighter than siblings?
-4. **Pass 2 — fix only the flagged images** (max one extra pass per image):
-   - Subject under logo → `--wm-pos top` (or `bottom`, or `x,y` fractions e.g. `0.5,0.25`).
-   - Busy / weak text → `--wm-pos auto` (picks the calmest of centre/top/bottom).
-   - Too heavy look on an already warm/dark photo → `--strength 0.7`; flat/hazy photo → `1.2`.
-   Re-run the script for just those files with the same `--out-dir` and the same `--prefix`
-   (rename to keep numbering if needed). Keep everything else at defaults.
-5. **Deliver.** Give the user the final JPGs (not the sheet) with whatever file-delivery tool
-   this surface has (e.g. SendUserFile / present_files; in Claude Code, report the output paths). Reply in Thai, short:
-   how many photos, which ones got a non-default setting and why (one line each). Nothing else.
+   Each image prints a JSON line: `lens, camera, phone, focus, subject_area, max_coc_px, depth,
+   wm_*, flags`. First lens run downloads the depth model (~99 MB, GitHub, cached).
+4. **Inspect** `_sheet.jpg` with Read (the "semi" step). Check per image:
+   - Focus landed on the intended subject? (`focus` = x,y fractions; compare with the picture.)
+   - Subject sharp as one piece, no halo or blurred head/wheels at its edge?
+   - Blur amount believable for a 50mm on full frame (not a miniature/tilt-shift look)?
+   - Watermark over the subject / unreadable? Grade broken (blown sky, far off from siblings)?
+5. **Pass 2 — fix only failing images** (max one extra pass each), using these fixes only:
+   - Wrong focus or `no_subject_found_check_focus` → `--focus x,y` on the subject's body.
+   - Miniature look / too much melt → larger `--subject-m` (or `--melt 1.0`); too little → smaller.
+   - `depth_fallback_check_blur` → depth model unavailable; keep result only if it looks natural,
+     else `--lens off`, and tell the user in one line.
+   - Subject under logo → `--wm-pos top|bottom|x,y`; busy/weak text → `--wm-pos auto`.
+   - Look too heavy → `--strength 0.7`; flat/hazy → `1.2`.
+   Re-run only those files with the same `--out-dir` and `--prefix`.
+6. **Deliver.** Final JPGs only (not the sheet), via this surface's file tool (SendUserFile /
+   present_files; in Claude Code report paths). Reply in Thai, short: how many photos, which got
+   the lens and which non-default settings and why (one line each). Nothing else.
 
-## Defaults (house preset — change only on request)
+## Defaults (house preset — change only on request or by the rules above)
 | option | default | note |
 |---|---|---|
-| `--strength` | 1.0 | 0–1.5 overall film look |
-| `--grain` | 0.030 | film grain amount |
-| `--wm-pos` | center | center / top / bottom / auto / none / x,y |
-| `--wm-scale` | 0.55 | logo width ÷ image width (use 0.7 for 9:16, 0.65 for 1:1/4:5) |
-| `--wm-opacity` | 0.62 | wordmark only; tagline is always boosted |
-| `--crop` | none | centre crop before grading |
-| `--target-long` | 3240 | upscales smaller photos; `--no-upscale` to keep size |
-| `--prefix` | "Rolling and Co" | output `Rolling and Co 01.jpg …`; `--prefix ""` keeps source names |
+| `--lens` | auto | auto / on / off |
+| `--dof` / `--aperture` | — / 1.4 | shallow 1.4, medium 2.8, deep 8 |
+| `--focus` | auto | auto = upright object over the ground, centre-weighted; or `x,y` |
+| `--subject-m` | 4.0 | metres to the focused subject |
+| `--melt` | 1.5 | compensates depth-model range compression; 1.0 = strict physics |
+| `--cat-eye` | 0.35 | corner bokeh squash |
+| `--thorium` | 1.0 | amber cast, only when the lens is on |
+| `--strength` | 1.0 | film look 0–1.5 |
+| `--grain` | 0.030 | |
+| `--wm-pos` / `--wm-scale` / `--wm-opacity` | center / 0.55 / 0.62 | scale 0.7 for 9:16, 0.65 for 1:1, 4:5 |
+| `--crop` | none | |
+| `--target-long` | 3240 | `--no-upscale` keeps size |
+| `--prefix` | "Rolling and Co" | `--prefix ""` keeps source names |
 
-## Red-team checks (failure modes this skill guards against)
-- **Drift between batches** → fixed defaults + fixed `--seed`; never tweak the grade by hand.
-- **Logo unreadable on sky / sun** → adaptive backdrop + bold tagline; verify on the sheet.
-- **Logo hides the product/rider** → pass 2 repositioning; the script cannot see subjects, you can.
-- **Over-processing a good photo** → lower `--strength` instead of adding new filters.
-- **Endless tweaking** → at most two passes; then deliver and offer adjustments in one line.
-- **Wrong asset** → only use `assets/rolling-logo-white.png`; never redraw the logo.
+## Red-team checks
+- **Drift** → fixed defaults + fixed seed; never tweak by hand.
+- **Fake "portrait mode" cut-out** → depth-layered rendering + edge-aware depth; check the subject edge.
+- **Blurring a real camera photo twice** → `--lens auto` keeps camera files off; don't force `on` without reason.
+- **Miniature look** → wrong `--subject-m`; distance controls melt, not a blur slider.
+- **Focus on the wrong thing** → verify `focus` on the sheet; the script cannot know intent, you can.
+- **Logo unreadable / hides subject** → backdrop + reposition.
+- **Endless tweaking** → max two passes, then deliver and offer adjustments in one line.
 
 ## Requirements
-Python 3 with `numpy` and `Pillow` (`pip install numpy pillow --break-system-packages` if missing).
+Python 3, `numpy`, `Pillow`, `opencv-python-headless`, `onnxruntime`
+(`pip install numpy pillow opencv-python-headless onnxruntime --break-system-packages`).
+Depth model: Depth Anything V2 Small (Apache-2.0), auto-downloaded to `~/.cache/rolling/`;
+or set `ROLLING_DEPTH_MODEL=/path/model.onnx`, or put it in `SKILL_DIR/models/`.
+Without it the lens falls back to a coarse heuristic depth and flags the image.

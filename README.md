@@ -4,6 +4,10 @@ A Claude Skill that gives every Rolling & Co. photo the same film look as the br
 original photos and adds the centred **ROLLING & CO. / LIFE KEEPS ROLLING.** watermark,
 ready for Facebook / Instagram ads. Type `/rolling`, upload photos, get graded JPGs back.
 
+Phone photos can also be rendered as if shot on a **full-frame Canon RP + Asahi Super-Takumar
+50mm f/1.4**: real depth-of-field fall-off from a depth map, round bokeh with cat's-eye corners,
+wide-open glow and the amber cast of thoriated glass.
+
 Skill ที่ปรับโทนภาพให้เป็นสไตล์ฟิล์มแบบภาพต้นฉบับของ Rolling & Co. และใส่ลายน้ำกลางภาพอัตโนมัติ
 ทุกชุดได้โทนเดียวกัน พิมพ์ `/rolling` แล้วอัปโหลดรูป
 
@@ -16,6 +20,11 @@ Skill ที่ปรับโทนภาพให้เป็นสไตล�
   backdrop when the area behind the logo is bright.
 - **Semi-automatic:** pass 1 uses fixed house defaults; Claude then reviews a contact sheet and
   re-runs only images where the logo covers the subject or is hard to read (max one extra pass).
+- **Full-frame lens emulation** (`--lens auto`: on for phone EXIF, off for camera files):
+  Depth Anything V2 depth → edge-aware refine → subject kept sharp head-to-toe →
+  thin-lens circle of confusion (`--subject-m`, `--dof shallow|medium|deep`) →
+  layered disc bokeh with highlight energy, bright rim, cat's-eye → spherical-aberration glow,
+  vignetting, thorium amber.
 - Upscales small photos to 3240 px long edge; optional crops `1:1`, `4:5`, `16:9`, `9:16`, `3:2`.
 
 ## Install / ติดตั้ง
@@ -41,7 +50,15 @@ git clone https://github.com/ElmatadorZ/Rolling-Co-PicStyle
 cp -r Rolling-Co-PicStyle/skills/rolling ~/.claude/skills/rolling
 ```
 
-Requires Python 3 with `numpy` and `Pillow` (`pip install numpy pillow`).
+Requires Python 3 with `numpy`, `Pillow`, `opencv-python-headless`, `onnxruntime`:
+```bash
+pip install numpy pillow opencv-python-headless onnxruntime
+```
+The depth model ([Depth Anything V2 Small](https://github.com/DepthAnything/Depth-Anything-V2),
+Apache-2.0, ONNX export by [fabio-sim](https://github.com/fabio-sim/Depth-Anything-ONNX), ~99 MB)
+downloads on first lens run to `~/.cache/rolling/` and is checksum-verified. Offline: set
+`ROLLING_DEPTH_MODEL=/path/model.onnx` or place it in `skills/rolling/models/`. Without it the lens
+falls back to a coarse heuristic depth and flags the image.
 
 ## Run the script directly / ใช้สคริปต์ตรง ๆ
 ```bash
@@ -49,6 +66,10 @@ python3 skills/rolling/scripts/rolling_grade.py photo1.jpg photo2.jpg \
   --out-dir out --sheet out/_sheet.jpg            # house defaults
 python3 skills/rolling/scripts/rolling_grade.py photo3.jpg --wm-pos top --out-dir out
 python3 skills/rolling/scripts/rolling_grade.py photo4.jpg --crop 4:5 --wm-scale 0.65 --out-dir out
+# phone photo -> full-frame Takumar look, rider ~5 m away
+python3 skills/rolling/scripts/rolling_grade.py phone.jpg --lens on --subject-m 5 --out-dir out
+python3 skills/rolling/scripts/rolling_grade.py phone.jpg --lens on --dof deep --out-dir out
+python3 skills/rolling/scripts/rolling_grade.py phone.jpg --lens on --focus 0.48,0.68 --out-dir out
 ```
 
 | option | default | meaning |
@@ -61,6 +82,12 @@ python3 skills/rolling/scripts/rolling_grade.py photo4.jpg --crop 4:5 --wm-scale
 | `--crop` | none | 1:1, 4:5, 16:9, 9:16, 3:2 |
 | `--target-long` / `--no-upscale` | 3240 | output long edge |
 | `--prefix` | `Rolling and Co` | output file names; `""` keeps source names |
+| `--lens` | auto | auto / on / off |
+| `--dof` / `--aperture` | – / 1.4 | shallow f/1.4, medium f/2.8, deep f/8 |
+| `--focus` | auto | auto or `x,y` fractions on the subject |
+| `--subject-m` | 4.0 | metres to subject (controls how much the scene melts) |
+| `--melt` | 1.5 | blur calibration (1.0 = strict thin-lens) |
+| `--cat-eye` / `--thorium` | 0.35 / 1.0 | corner bokeh squash / amber cast |
 
 Each image prints a JSON line (`wm_pos`, `wm_busy`, `wm_bright`, `backdrop`, `flags`) that the
 skill uses to decide on a second pass.
@@ -70,11 +97,12 @@ skill uses to decide on a second pass.
 .claude-plugin/        plugin.json, marketplace.json, icon.png
 skills/rolling/
   SKILL.md             the brain: workflow, defaults, red-team checks
-  scripts/rolling_grade.py   the body: grade + watermark engine
+  scripts/rolling_grade.py   the body: lens -> grade -> watermark (entry point)
+  scripts/takumar_lens.py    full-frame / Super-Takumar 50mm f/1.4 lens engine
   assets/rolling-logo-white.png
 dist/rolling.skill     upload package for Claude apps
 ```
 
 ## License
-Code: Apache-2.0. The Rolling & Co. name and logo are trademarks of Rolling & Co. and are
+Code: Apache-2.0. Depth model: Depth Anything V2 Small, Apache-2.0 (downloaded, not bundled). The Rolling & Co. name and logo are trademarks of Rolling & Co. and are
 included only so the skill can watermark the brand's own photos.
