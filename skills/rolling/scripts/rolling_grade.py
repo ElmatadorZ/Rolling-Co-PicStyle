@@ -231,8 +231,12 @@ def process(path, args, idx):
     if lens_info.get("lens", "off").startswith("takumar") and args.thorium > 0:
         a = np.clip(a * (1 + (THORIUM - 1) * args.thorium), 0, 1)
     img = Image.fromarray((a * 255).astype(np.uint8))
-    img = img.filter(ImageFilter.UnsharpMask(radius=max(img.size) / 80, percent=int(22 * s), threshold=0))
-    img = img.filter(ImageFilter.UnsharpMask(radius=1.6, percent=int(80 * min(s, 1.2)), threshold=4))
+    lens_on = lens_info.get("lens", "off").startswith("takumar")
+    # large-radius "clarity" draws halos where a sharp subject meets smooth bokeh -> almost off with lens
+    img = img.filter(ImageFilter.UnsharpMask(radius=max(img.size) / 80,
+                                             percent=int((5 if lens_on else 22) * s), threshold=0))
+    fine = 30 if lens_on else 80      # Takumar wide open is soft; phone files are pre-sharpened
+    img = img.filter(ImageFilter.UnsharpMask(radius=1.6, percent=int(fine * min(s, 1.2)), threshold=4))
     img = halation(img, s)
     a = np.asarray(img).astype(np.float32) / 255.0
     a = vignette(a, s)

@@ -123,6 +123,14 @@ def refine_depth(disp, rgb01):
     r = max(4, int(max(disp.shape) / 400))
     d = guided_filter(g, disp, r, 1e-3)
     d = guided_filter(g, d, max(2, r // 2), 2e-4)
+    # snap depth discontinuities: a pixel belongs to the near OR the far side, never "half way",
+    # otherwise a ring of half-blurred background texture appears around sharp subjects
+    k = np.ones((7, 7), np.uint8)
+    dmin, dmax = cv2.erode(d, k), cv2.dilate(d, k)
+    edge = (dmax - dmin) > 0.08
+    snapped = np.where(np.abs(d - dmin) < np.abs(d - dmax), dmin, dmax)
+    d = np.where(edge, snapped, d)
+    d = guided_filter(g, d.astype(np.float32), 2, 5e-5)   # anti-alias along image edges
     return np.clip(d, 0, 1).astype(np.float32)
 
 
@@ -154,8 +162,11 @@ def subject_mask(disp, fx, fy):
     h, w = small.shape
     sx, sy = min(w - 1, int(fx * w)), min(h - 1, int(fy * h))
     fv = float(np.median(small[max(0, sy - 2):sy + 3, max(0, sx - 2):sx + 3]))
-    rowmed = np.median(small, axis=1)
-    resid = small - rowmed[:, None]
+    # ground/background trend per row: low percentile (a wide handlebar can fill >50 % of a row,
+    # so the median would mistake the object for ground), smoothed across rows
+    rowbg = np.percentile(small, 20, axis=1).astype(np.float32)
+    rowbg = cv2.GaussianBlur(rowbg[:, None], (0, 0), max(1.0, h / 40))[:, 0]
+    resid = small - rowbg[:, None]
     obj = resid > 0.04
     # background level just around the subject
     ring = np.zeros_like(obj)
@@ -256,9 +267,18 @@ def render(lin, disp, fval, aperture, k_px, cat_eye=0.35, highlight=3.0):
     rn = np.sqrt(((xx - W / 2) / (W / 2)) ** 2 + ((yy - H / 2) / (H / 2)) ** 2) / np.sqrt(2)
     zone = np.clip((rn - 0.35) / 0.55, 0, 1) * cat_eye
 
+    # contaminated edge pixels: on the blurrier side of a strong depth step they still carry the
+    # sharp object's colour (anti-aliasing / depth misalignment). Rendering them blurred smears a dark
+    # ghost of the subject into the bokeh. Make them holes; blurred neighbours fill them.
+    ac = np.abs(coc).astype(np.float32)
+    win = np.ones((2 * max(2, W // 500) + 1,) * 2, np.uint8)
+    lo_, hi_ = cv2.erode(ac, win), cv2.dilate(ac, win)
+    hole = ((hi_ - lo_) > 6) & (ac > lo_ + 1.0)
+    keep = (~hole).astype(np.float32)
+
     eye = np.eye(len(centers), dtype=np.float32)
     for i, c in enumerate(centers):
-        m = np.interp(coc, centers, eye[i]).astype(np.float32)
+        m = np.interp(coc, centers, eye[i]).astype(np.float32) * keep
         if m.max() < 1e-3:
             continue
         r = abs(c)

@@ -57,6 +57,8 @@ Never re-implement any step inline; always call the script so every run is ident
 5. **Pass 2 — fix only failing images** (max one extra pass each), using these fixes only:
    - Wrong focus or `no_subject_found_check_focus` → `--focus x,y` on the subject's body.
    - Miniature look / too much melt → larger `--subject-m` (or `--melt 1.0`); too little → smaller.
+     Close-ups looking down at a nearby surface (road under handlebar, table under cup): `--melt 1.0`,
+     because that background is not at infinity.
    - `depth_fallback_check_blur` → depth model unavailable; keep result only if it looks natural,
      else `--lens off`, and tell the user in one line.
    - Subject under logo → `--wm-pos top|bottom|x,y`; busy/weak text → `--wm-pos auto`.
