@@ -339,12 +339,16 @@ def main():
         # per-image overrides in one call:  photo.jpg@subject_m=0.8;wm_pos=top;focus=0.5,0.4
         pth, _, ov = spec.partition("@")
         a = argparse.Namespace(**vars(args))
+        n = (args.index or 0) + i
         for kv in filter(None, ov.split(";")):
             k, _, v = kv.partition("=")
             k = k.strip().replace("-", "_")
+            if k == "n":                      # keep the original number (and file name) in pass 2
+                n = int(v) - 1
+                continue
             cur = getattr(a, k)
             setattr(a, k, type(cur)(v) if isinstance(cur, (int, float)) and not isinstance(cur, bool) else v)
-        outs.append(process(pth, a, i if args.index is None else args.index + i))
+        outs.append(process(pth, a, n))
     if args.sheet:
         contact_sheet(outs, args.sheet)
 

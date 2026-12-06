@@ -15,6 +15,8 @@ Never process images any other way. `SKILL_DIR` = folder of this file.
   close-up detail 0.6–1 · product/bike filling frame 1.5–3 · person on road 4–8 · far figure 10–15 ·
   landscape → `lens=off`. Looking down at a nearby surface (road under bars, table under cup) → `melt=1.0`.
 - **focus**: `auto` unless the subject is obvious and off-centre → `focus=x,y` (fractions).
+  Close-ups: aim at a solid part (stem body, frame), never a thin cable or mount — auto often picks
+  the nearest lever, so set it explicitly.
 - **wm_pos**: `center`; `top`/`bottom` if the logo would sit on the subject.
 - User words only: ชัดตื้น→`dof=shallow`, ปานกลาง→`medium`, ชัดลึก→`deep`; crop `1:1|4:5|16:9|9:16|3:2`
   (`wm_scale=0.65`, 9:16 → `0.7`).
@@ -34,7 +36,7 @@ First lens run downloads the depth model once (~99 MB, cached).
 Numbered thumbs, red cross = focus point. Fail an image only if: cross is off the subject ·
 subject not sharp as one piece · miniature look · logo on subject/unreadable · grade far off its siblings.
 
-## 4. Re-run only failed images, once, in one call (`--index N-1` keeps its file name)
+## 4. Re-run only failed images, once, in one call (add `n=<number>` to keep each file name)
 | symptom / flag | fix |
 |---|---|
 | cross off subject, `no_subject_found_check_focus` | `focus=x,y` |
