@@ -102,7 +102,7 @@ The contact sheet numbers each image and marks the focus point with a red cross,
 enough to review a batch. Re-run a single image with `--index N-1` to keep its file name.
 
 ## Version
-Current: **v1.4.0** — history, benchmarks and dead ends in
+Current: **v1.5.0** — history, benchmarks and dead ends in
 [docs/wiki/10-Version-History.md](docs/wiki/10-Version-History.md).
 
 ## Structure

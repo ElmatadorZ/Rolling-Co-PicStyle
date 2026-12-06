@@ -17,6 +17,9 @@ Never process images any other way. `SKILL_DIR` = folder of this file.
 - **focus**: `auto` unless the subject is obvious and off-centre → `focus=x,y` (fractions).
   Close-ups: aim at a solid part (stem body, frame), never a thin cable or mount — auto often picks
   the nearest lever, so set it explicitly.
+- **light**: `auto` (default) keeps the photographer's light when it is the subject — night, blue hour,
+  sun in frame (golden), bright high-key — and grades everything else to the house look. JSON shows
+  `light` only when it is not normal. Override only if the auto pick is visibly wrong.
 - **wm_pos**: `center`; `top`/`bottom` if the logo would sit on the subject.
 - User words only: ชัดตื้น→`dof=shallow`, ปานกลาง→`medium`, ชัดลึก→`deep`; crop `1:1|4:5|16:9|9:16|3:2`
   (`wm_scale=0.65`, 9:16 → `0.7`).
@@ -45,6 +48,8 @@ subject not sharp as one piece · miniature look · logo on subject/unreadable �
 | `depth_fallback_check_blur` | keep if natural, else `lens=off`; tell user in one line |
 | logo on subject / `busy_watermark_area` | `wm_pos=top`/`bottom`/`auto` |
 | look too heavy / flat | `strength=0.7` / `1.2` |
+| night/sunset/blue sky lost its light | `light=night` / `golden` / `blue` |
+| logo backdrop dims the sun | move logo away from the sun (`wm_pos=x,y`, smaller `wm_scale`) |
 | `no_exif_decide_lens` | already decided in step 1 — ignore |
 
 ## 5. Deliver

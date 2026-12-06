@@ -44,8 +44,45 @@ def center_crop(img, ratio):
     return img.crop((0, y, w, y + nh))
 
 
-def film_grade(a, s):
+def classify_light(a):
+    """Is the light itself the subject? Then the grade must not normalise it away.
+    Thresholds measured on 21 real photos (wiki page 10): night median 0.11 vs >=0.25 for the rest;
+    blue hour R/B 0.80 vs >=0.93; sun in frame warm-bright 0.27 % vs <=0.04 %."""
+    h, w = a.shape[:2]
+    f = max(1, max(h, w) // 512)
+    t = a[::f, ::f]
+    L = lum(t)
+    med = float(np.median(L))
+    m = t.reshape(-1, 3).mean(0)
+    rb = float(m[0] / max(m[2], 1e-3))
+    mx, mn = t.max(-1), t.min(-1)
+    sat = (mx - mn) / np.maximum(mx, 1e-3)
+    orange = (t[..., 0] > t[..., 1] * 1.05) & (t[..., 0] >= t[..., 2])     # sun, not sunlit green leaves
+    warm_bright = float(((L > 0.85) & (sat > 0.25) & orange).mean())
+    if med < 0.18 or (L < 0.08).mean() > 0.25:
+        return "night"
+    if rb < 0.88:
+        return "blue"
+    if warm_bright > 0.0012:
+        return "golden"
+    if med > 0.60:
+        return "highkey"
+    return "normal"
+
+
+# how much of each brand step to apply when the light is the subject (normal = 1 everywhere)
+LIGHT_MIX = {  # black lift, shadow tint, highlight tint, warmth, halation
+    "night":   (0.0, 0.3, 0.6, 0.3, 0.5),
+    "blue":    (0.4, 0.3, 0.3, 0.0, 0.5),
+    "golden":  (0.5, 0.6, 1.0, 0.5, 0.0),
+    "highkey": (0.6, 0.6, 0.8, 0.5, 0.5),
+}
+
+
+def film_grade(a, s, light="normal"):
     """a: float RGB 0..1, s: strength 0..1.5"""
+    if light != "normal":
+        return film_grade_preserve(a, s, LIGHT_MIX[light])
     # 1) normalise exposure on luminance so every photo starts alike
     L = lum(a)
     lo, hi = np.percentile(L, 0.5), np.percentile(L, 99.7)
@@ -82,6 +119,29 @@ def film_grade(a, s):
     # 6) golden-hour warmth (the signature of the original photos)
     warm = np.array([1.0 + 0.07 * s, 1.0 + 0.015 * s, 1.0 - 0.13 * s], np.float32)
     a = a * warm
+    return np.clip(a, 0, 1)
+
+
+def film_grade_preserve(a, s, mix):
+    """Same film character, but the photographer's exposure and colour of light are kept:
+    no exposure normalisation, no white-balance neutralisation, scaled brand tints."""
+    k_black, k_sh, k_hi, k_warm, _ = mix
+    x = a + 0.18 * s * (a - 0.5) * (1 - np.abs(2 * a - 1))
+    black, white = 0.055 * s * k_black, 1 - 0.05 * s
+    a = black + x * (white - black)
+    L = lum(a)[..., None]
+    sw = np.clip(1 - L * 1.6, 0, 1) * 0.22 * s * k_sh
+    hw = np.clip((L - 0.55) * 2.2, 0, 1) * 0.16 * s * k_hi
+    a = a * (1 - sw) + SHADOW_TINT * sw
+    a = a * (1 - hw) + (a * HIGHLIGHT_TINT) * hw
+    L = lum(a)[..., None]
+    a = L + (a - L) * (1 - 0.06 * s)
+    green = np.clip((a[..., 1] - np.maximum(a[..., 0], a[..., 2])) * 4, 0, 1)
+    a[..., 0] += green * 0.035 * s
+    a[..., 2] -= green * 0.025 * s
+    a = np.clip(a, 0, 1)
+    sk = s * k_warm
+    a = a * np.array([1.0 + 0.07 * sk, 1.0 + 0.015 * sk, 1.0 - 0.13 * sk], np.float32)
     return np.clip(a, 0, 1)
 
 
@@ -219,13 +279,17 @@ def lens_stage(raw, img, args):
 def process(path, args, idx):
     raw = Image.open(path)
     img = ImageOps.exif_transpose(raw).convert("RGB")
+    # judge the light on the untouched photo (the lens stage adds its own warm bloom)
+    light = args.light if args.light != "auto" else \
+        classify_light(np.asarray(img).astype(np.float32) / 255.0)
     img, lens_info = lens_stage(raw, img, args)
     if args.crop != "none":
         img = center_crop(img, CROPS[args.crop])
     # colour grade is per-pixel -> do it at native size, upscale after (same look, fewer pixels)
     s = args.strength
     a = np.asarray(img.filter(ImageFilter.GaussianBlur(0.5))).astype(np.float32) / 255.0
-    a = film_grade(a, s)
+    lens_info["light"] = light
+    a = film_grade(a, s, light)
     if lens_info.get("lens", "off").startswith("takumar") and args.thorium > 0:
         a = np.clip(a * (1 + (THORIUM - 1) * args.thorium), 0, 1)
     img = Image.fromarray((a * 255).astype(np.uint8))
@@ -239,8 +303,9 @@ def process(path, args, idx):
         img = img.filter(ImageFilter.UnsharpMask(radius=max(img.size) / 80, percent=int(22 * s), threshold=0))
     fine = 30 if lens_on else 80      # Takumar wide open is soft; phone files are pre-sharpened
     img = img.filter(ImageFilter.UnsharpMask(radius=1.6, percent=int(fine * min(s, 1.2)), threshold=4))
-    if not lens_on:                   # the lens stage already rendered highlight bloom
-        img = halation(img, s)
+    hk = 1.0 if light == "normal" else LIGHT_MIX[light][4]
+    if not lens_on and hk > 0:        # the lens stage already rendered highlight bloom
+        img = halation(img, s * hk)
     a = np.asarray(img).astype(np.float32) / 255.0
     a = vignette(a, s)
     a = grain(a, args.grain * (max(a.shape[:2]) / 3240) ** 0.3, args.seed + idx)
@@ -272,6 +337,7 @@ def process(path, args, idx):
     else:  # only what the brain needs to decide pass 2 (keeps tokens low)
         rep = {"i": idx + 1, "out": os.path.basename(op), "lens": info.get("lens", "off")[:7],
                "cache": info.get("cache"),
+               "light": None if info.get("light") == "normal" else info.get("light"),
                "focus": info.get("focus"), "wm": info.get("wm_pos"), "flags": flags}
         rep = {k: v for k, v in rep.items() if v not in (None, [])}
     print(json.dumps(rep, ensure_ascii=False, separators=(",", ":")))
@@ -320,6 +386,9 @@ def main():
     p.add_argument("--sheet", default="", help="write a contact sheet preview here")
     p.add_argument("--verbose", action="store_true", help="full JSON per image")
     p.add_argument("--no-cache", action="store_true", help="ignore and do not write the lens cache")
+    p.add_argument("--light", default="auto",
+                   choices=["auto", "normal", "night", "blue", "golden", "highkey"],
+                   help="auto detects photos where the light is the subject and keeps it")
     p.add_argument("--index", type=int, default=None, help="numbering offset (pass 2 keeps names)")
     # full-frame lens emulation (Canon RP + Super-Takumar 50mm f/1.4)
     p.add_argument("--lens", default="auto", choices=["auto", "on", "off"],
